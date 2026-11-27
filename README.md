@@ -149,8 +149,16 @@ already-downloaded FreeBSD base archive.
 Schneider does not officially list ModBus support for SMC units, but the
 SMC1000-2UC exposes it (front panel setting `cP.1`).
 
-Tested on that unit: full data (status, voltages, load, charge, runtime,
-temperature, battery date, nominal ratings) and the pfSense dashboard card.
+Tested on that unit with v1.0.0:
+
+- reads: every `apcaccess` field (status, voltages, load, power, charge,
+  runtime, temperature, battery and manufacturing dates, serial, firmware)
+- the pfSense dashboard card and the NIS server (port 3551)
+- writes: battery date set and read back; self-test started and passed;
+  alarm test
+- the USB lock keeping a second program off the UPS
+- stop/start of the service, and `uninstall.sh` / `install.sh` from the
+  release package
 
 ## Credits
 
