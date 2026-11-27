@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the libmodbus-USB build of apcupsd/apcaccess over the ones from
+# Installs the ModBus-USB build of apcupsd/apcaccess over the ones from
 # pfSense's apcupsd package, and locks the package so updates don't replace
 # them. The pfSense apcupsd GUI, dashboard widget and config are untouched.
 # Run as root on the pfSense box from the extracted release folder.
@@ -25,15 +25,20 @@ while pgrep -x apcupsd >/dev/null 2>&1; do
 done
 rm -f /var/run/apcupsd.pid
 
-for f in apcupsd apcaccess; do
-    if [ ! -f "$SBIN/$f.orig" ]; then
+# Back up the stock binaries. Only this build contains the lock path, so a
+# binary without it is stock -- including a newer stock one put back by a
+# pfSense upgrade, which then replaces the old backup.
+if ! grep -q "apcupsd-modbus-usb.lock" "$SBIN/apcupsd" 2>/dev/null; then
+    for f in apcupsd apcaccess; do
         cp -p "$SBIN/$f" "$SBIN/$f.orig"
         echo "saved stock $f as $SBIN/$f.orig"
-    fi
+    done
+fi
+for f in apcupsd apcaccess; do
     install -m 555 "$HERE/$f" "$SBIN/$f"
 done
 pkg lock -y apcupsd >/dev/null 2>&1 || true
-echo "installed libmodbus-USB apcupsd; apcupsd package locked"
+echo "installed ModBus-USB apcupsd; apcupsd package locked"
 
 if [ -x "$RC" ]; then
     "$RC" start
@@ -41,7 +46,14 @@ else
     "$SBIN/apcupsd"
 fi
 
-echo "waiting 60s for the first full read..."
-sleep 60
-"$SBIN/apcaccess" | grep -E 'STATUS|MODEL|LINEV|LOADPCT|BCHARGE|TIMELEFT|BATTV|ITEMP|LINEFREQ|NOMOUTV|NOMAPNT|BATTDATE' \
-    || echo "no data yet - check: grep apcupsd /var/log/system.log | tail"
+echo "waiting for the first full read (up to 90s)..."
+i=0
+while [ $i -lt 90 ]; do
+    if "$SBIN/apcaccess" 2>/dev/null | grep -Eq '^STATUS +: +[A-Z]'; then
+        "$SBIN/apcaccess" | grep -E '^(MODEL|STATUS|LINEV|LOADPCT|BCHARGE|TIMELEFT|BATTV|ITEMP|LINEFREQ|NOMOUTV|NOMAPNT|NOMPOWER|BATTDATE) '
+        exit 0
+    fi
+    sleep 2
+    i=$((i + 2))
+done
+echo "no data yet - check: grep apcupsd /var/log/system.log | tail"

@@ -1,8 +1,9 @@
 #!/bin/sh
 # Cross-builds, for pfSense 2.9.x (FreeBSD, amd64) from a Linux host:
 #
-#   1. apcupsd with its MODBUS-over-USB transport replaced by libmodbus'
-#      RTU-over-USB backend (drop-in for the pfSense apcupsd package)
+#   1. apcupsd with its MODBUS-over-USB transport replaced by a new one
+#      (ModbusHidComm, libusb-1.0) that matches APC's late, in-order replies
+#      to their requests (drop-in for the pfSense apcupsd package)
 #   2. optionally (BUILD_NUT=1) the NUT apc_modbus driver with USB support
 #
 # Host requirements (Debian/Ubuntu package names):
@@ -95,8 +96,8 @@ export LDFLAGS="-fuse-ld=lld"
 export CPPFLAGS="-I$SYSROOT/usr/include"
 HOSTARGS="--host=$FREEBSD_TRIPLE --build=$(/usr/bin/uname -m)-pc-linux-gnu"
 
-# --- libmodbus (NUT fork, rtu_usb branch), static --------------------------
-if [ ! -f "$STAGE/lib/libmodbus.a" ]; then
+# --- libmodbus (NUT fork, rtu_usb branch), static: only NUT needs it -------
+if [ "$BUILD_NUT" = "1" ] && [ ! -f "$STAGE/lib/libmodbus.a" ]; then
     echo ">> building libmodbus ($LIBMODBUS_BRANCH @ $LIBMODBUS_COMMIT)"
     rm -rf "$WORK/libmodbus"
     git clone -q -b "$LIBMODBUS_BRANCH" "$LIBMODBUS_URL" "$WORK/libmodbus"
@@ -115,18 +116,18 @@ if [ ! -f "$STAGE/lib/libmodbus.a" ]; then
     )
 fi
 
-# --- apcupsd with libmodbus USB transport -----------------------------------
-echo ">> building apcupsd ($APCUPSD_COMMIT + libmodbus USB transport)"
+# --- apcupsd with the HID MODBUS transport -----------------------------------
+echo ">> building apcupsd ($APCUPSD_COMMIT + HID MODBUS transport)"
 rm -rf "$WORK/apcupsd"
 git clone -q "$APCUPSD_URL" "$WORK/apcupsd"
 git -C "$WORK/apcupsd" checkout -q "$APCUPSD_COMMIT"
 (
     cd "$WORK/apcupsd"
-    git apply "$TOP/patches/apcupsd/0001-libmodbus-usb-transport.patch"
+    git apply "$TOP/patches/apcupsd/0001-hid-modbus-transport.patch"
     for p in "$TOP"/patches/apcupsd/freebsd-*; do
         patch -s -p0 < "$p"
     done
-    LD="$CXX" CPPFLAGS="$CPPFLAGS -I$STAGE/include" ./configure $HOSTARGS --prefix=/usr/local \
+    LD="$CXX" ./configure $HOSTARGS --prefix=/usr/local \
         --sbindir=/usr/local/sbin --sysconfdir=/usr/local/etc/apcupsd \
         --with-nologin=/var/run --disable-install-distdir --with-serial-dev=/dev/usv \
         --enable-dumb --enable-apcsmart --enable-modbus --enable-modbus-usb \
@@ -134,7 +135,7 @@ git -C "$WORK/apcupsd" checkout -q "$APCUPSD_COMMIT"
         ac_cv_path_SHUTDOWN=/sbin/shutdown > "$WORK/apcupsd-configure.log" 2>&1
     grep -q 'modbus-usb' "$WORK/apcupsd-configure.log" \
         || { echo "apcupsd configure did not enable modbus-usb"; exit 1; }
-    make -j"$JOBS" DRVLIBS="$STAGE/lib/libmodbus.a -lusb" > "$WORK/apcupsd-make.log" 2>&1
+    make -j"$JOBS" DRVLIBS="-lusb" > "$WORK/apcupsd-make.log" 2>&1
 )
 
 mkdir -p "$WORK/pkg/apcupsd-modbus"

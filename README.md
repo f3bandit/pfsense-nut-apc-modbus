@@ -5,8 +5,8 @@ Reliable **ModBus-over-USB** for APC Smart-UPS units on **pfSense 2.9.x**
 
 The main build is a **drop-in apcupsd** for the pfSense **apcupsd** package:
 same Services → UPS page, same dashboard card, same `apcaccess`, same shutdown
-behaviour — with apcupsd's fragile homemade USB transport replaced by the
-maintained RTU-over-USB transport from Network UPS Tools' `libmodbus` fork.
+behaviour — with apcupsd's ModBus-over-USB transport replaced by a new one
+written for how APC's USB gateway actually behaves.
 
 An optional build of NUT's own `apc_modbus` driver with USB support is
 included for people who use the pfSense **nut** package instead.
@@ -15,31 +15,47 @@ included for people who use the pfSense **nut** package instead.
 
 - **apcupsd** has had no release since 3.14.14 (May 2016). Its ModBus-over-USB
   support was added experimentally just before development stopped. Its
-  transport (`ModbusUsbComm`) pairs USB HID reports with requests by hand and
-  falls out of sync when replies arrive late — which they do on pfSense 2.9.x
-  (FreeBSD 16.0-CURRENT). The result is values landing in the wrong fields
-  (temperature showing line frequency, ~236 V "battery voltage", etc.) or no
-  data at all.
-- **NUT's `libmodbus` fork** (`rtu_usb` branch) has a maintained ModBus-over-USB
-  transport used by NUT's `apc_modbus` driver on Linux. FreeBSD's packages
-  don't include it, so it isn't available on pfSense out of the box.
+  transport (`ModbusUsbComm`) expects each reply to arrive right after its
+  request. On pfSense 2.9.x (FreeBSD 16.0-CURRENT) the UPS's replies arrive
+  late, so values land in the wrong fields (temperature showing line
+  frequency, ~236 V "battery voltage", etc.) or there's no data at all.
+- **libmodbus' RTU-over-USB transport** (NUT's fork) was tried first and has
+  the same problem: it also expects the reply to the request it just sent.
+
+## How the UPS's USB gateway behaves
+
+Measured on an SMC1000-2UC (firmware UPS 18.2):
+
+- A request goes out as HID output report `0x90`; its reply comes back as
+  input report `0x89` (63 bytes of MODBUS frame, no CRC).
+- Replies come back **in order, but late**: a reply usually only comes out
+  once one or two more requests have been sent after it. Waiting longer
+  doesn't help; sending another request does.
+- A read reply carries no register address, so two reads of the same size
+  can't be told apart by their contents.
 
 ## What's changed in apcupsd
 
 Only the transport. `src/drivers/modbus/ModbusUsbComm.cpp` is replaced by
-`LibModbusUsbComm.cpp` (see `patches/apcupsd/0001-libmodbus-usb-transport.patch`),
-which implements apcupsd's existing `ModbusComm` interface on top of
-`libmodbus`:
+`ModbusHidComm.cpp` (see `patches/apcupsd/0001-hid-modbus-transport.patch`),
+which talks to the UPS directly with libusb-1.0 (FreeBSD base):
 
-- request/response framing, CRC and reply matching done by libmodbus
-- 3 s response timeout (APC USB replies can take well over a second)
-- Modbus RTU inter-frame delay between requests
-- retries, and a reconnect — which resets the USB device — on persistent failure
+- every request sent is queued until its reply arrives, and each reply is
+  matched to the oldest queued request it fits (by function, byte count, or
+  the echoed register for writes); requests it skipped are dropped as lost
+- while waiting, small "pump" reads (3 registers at 128, a size apcupsd never
+  reads) are sent to push a late reply out
+- at start, and whenever the queue stops making sense, the gateway is drained
+  and re-synced with reads in a shuffled mix of sizes apcupsd never uses,
+  until three replies in a row match the queue exactly
+- after three failed reads in a row the USB device is reopened
+- a lock file (`/var/run/apcupsd-modbus-usb.lock`) keeps a second program off
+  the UPS, since interleaved requests would break the ordering
 - `DEVICE` in `apcupsd.conf` still selects a UPS by serial number (blank = first APC unit)
 
 Everything else — apcupsd's register map, status/event handling, shutdown
-logic, NIS server and `apcaccess` — is unchanged. libmodbus is linked
-statically; the binaries only need libraries already in the FreeBSD base.
+logic, NIS server and `apcaccess` — is unchanged. The binaries only need
+libraries already in the FreeBSD base.
 
 The apcupsd source is the
 [apcupsd-modbus-hardening](https://github.com/seba1337/apcupsd-modbus-hardening)
@@ -61,10 +77,11 @@ for apcupsd are applied on top.
    cd /tmp && tar xzf pfsense-apcupsd-modbus.tar.gz && sh apcupsd-modbus/install.sh
    ```
 
-   This stops apcupsd, saves the stock binaries as `apcupsd.orig` /
-   `apcaccess.orig`, installs the new ones, locks the apcupsd package so
-   pfSense updates don't overwrite them, restarts the service and prints the
-   UPS values after the first full read.
+   This stops every running apcupsd, saves the stock binaries as
+   `apcupsd.orig` / `apcaccess.orig` (a stock binary put back by a pfSense
+   upgrade replaces the old backup), installs the new ones, locks the apcupsd
+   package so pfSense updates don't overwrite them, restarts the service and
+   prints the UPS values after the first full read.
 
 The dashboard card and Services → UPS page keep working as before.
 
@@ -109,7 +126,7 @@ Cross-compiled from a Linux host — no FreeBSD machine needed.
 ```sh
 sudo apt install clang lld llvm autoconf automake libtool pkg-config git curl xz-utils make patch
 ./build.sh               # apcupsd
-BUILD_NUT=1 ./build.sh   # apcupsd + NUT apc_modbus
+BUILD_NUT=1 ./build.sh   # apcupsd + NUT apc_modbus (also builds libmodbus)
 ```
 
 Output goes to `out/`. Set `FREEBSD_BASE_TXZ=/path/to/base.txz` to reuse an
@@ -120,7 +137,7 @@ already-downloaded FreeBSD base archive.
 | Component | Version |
 |---|---|
 | apcupsd | apcupsd-modbus-hardening `d472e0b` (3.14.14 based) |
-| libmodbus (NUT fork) | `rtu_usb` `e70f8c4` |
+| libmodbus (NUT fork, NUT build only) | `rtu_usb` `e70f8c4` |
 | NUT (optional) | `v2.8.5` `0e051f9` |
 | FreeBSD sysroot | 15.0-RELEASE base |
 
@@ -132,16 +149,16 @@ already-downloaded FreeBSD base archive.
 Schneider does not officially list ModBus support for SMC units, but the
 SMC1000-2UC exposes it (front panel setting `cP.1`).
 
-Hardware testing is in progress; a release will be published once it is
-confirmed working.
+Tested on that unit: full data (status, voltages, load, charge, runtime,
+temperature, battery date, nominal ratings) and the pfSense dashboard card.
 
 ## Credits
 
-- **pfSense port, libmodbus transport for apcupsd, build:** f3bandit
+- **pfSense port, HID MODBUS transport for apcupsd, build:** f3bandit
 - **apcupsd:** Kern Sibbald, Adam Kropelin (original ModBus driver) and the
   apcupsd contributors
 - **apcupsd ModBus hardening fork:** seba1337
-- **libmodbus and its RTU-over-USB transport:** Stéphane Raimbault and the
+- **libmodbus and its RTU-over-USB transport (NUT build):** Stéphane Raimbault and the
   libmodbus contributors; USB transport from the
   [Network UPS Tools libmodbus fork](https://github.com/networkupstools/libmodbus/tree/rtu_usb)
 - **`apc_modbus` driver and NUT:** the [Network UPS Tools](https://github.com/networkupstools/nut)

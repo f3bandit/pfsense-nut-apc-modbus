@@ -1,0 +1,712 @@
+diff --git a/src/drivers/modbus/Makefile b/src/drivers/modbus/Makefile
+index 547cb6b..4111c1f 100644
+--- a/src/drivers/modbus/Makefile
++++ b/src/drivers/modbus/Makefile
+@@ -2,7 +2,7 @@ topdir:=../../..
+ include $(topdir)/autoconf/targets.mak
+ 
+ SRCS = mapping.cpp modbus.cpp ModbusComm.cpp ModbusRs232Comm.cpp \
+-       $(if $(MODBUSUSB),ModbusUsbComm.cpp)
++       $(if $(MODBUSUSB),ModbusHidComm.cpp)
+ 
+ all-targets: libmodbusdrv.a
+ 
+diff --git a/src/drivers/modbus/ModbusHidComm.cpp b/src/drivers/modbus/ModbusHidComm.cpp
+new file mode 100644
+index 0000000..34efea0
+--- /dev/null
++++ b/src/drivers/modbus/ModbusHidComm.cpp
+@@ -0,0 +1,565 @@
++/*
++ * ModbusHidComm.cpp
++ *
++ * MODBUS-over-USB transport for apcupsd: APC's USB HID MODBUS gateway,
++ * driven directly with libusb-1.0.
++ */
++
++/*
++ * Copyright (C) 2026 f3bandit
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of version 2 of the GNU General
++ * Public License as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public
++ * License along with this program; if not, write to the Free
++ * Software Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
++ * MA 02110-1335, USA.
++ */
++
++/*
++ * How the gateway behaves (measured on an SMC1000-2UC, firmware UPS 18.2,
++ * under pfSense 2.9.x / FreeBSD):
++ *
++ * - A request goes out as output report 0x90 and its reply comes back as
++ *   input report 0x89: 63 bytes of MODBUS frame (slave, function, data),
++ *   no CRC.
++ * - Replies come back in the order the requests went in, but late: a reply
++ *   usually only comes out once one or two more requests have been sent
++ *   after it. Waiting longer doesn't help; sending something does.
++ * - A read reply carries no register address, so two reads of the same
++ *   size can't be told apart by their contents.
++ *
++ * So every request sent is queued until its reply arrives, and a reply is
++ * matched to the oldest queued request it fits; requests ahead of it that
++ * it skipped are taken as lost. While waiting for a reply, "pumps" (small,
++ * harmless reads) are sent to push it out. Pumps read 3 registers, a size
++ * apcupsd itself never reads.
++ *
++ * At start (and whenever the queue stops making sense) SyncQueue() drains
++ * whatever the gateway still holds, then sends reads in a shuffled mix of
++ * sizes apcupsd never uses, until three replies in a row match the front
++ * of the queue exactly. From then on the queue and the gateway agree.
++ *
++ * Only one program may drive the gateway: a second one interleaving its
++ * requests would break the ordering above. A lock file keeps a second
++ * apcupsd (or anything else using this transport) off the UPS.
++ */
++
++#include <fcntl.h>
++#include <sys/file.h>
++#include <time.h>
++#include <unistd.h>
++#include <stdlib.h>
++
++// apcupsd has its own include/libusb.h (the libusb-0.1 API), which wins over
++// the system one; reach FreeBSD's libusb-1.0 header by a path only it has.
++#include <dev/usb/../../libusb.h>
++
++#include "apc.h"
++#include "ModbusHidComm.h"
++
++static const uint16_t APC_USB_VID = 0x051d;
++
++static uint64_t NowMs()
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static void TrimRight(char *s)
++{
++   size_t n = strlen(s);
++   while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t'))
++      s[--n] = '\0';
++}
++
++bool ModbusHidComm::Open(const char *dev)
++{
++   static bool usb_initialized = false;
++
++   Close();
++   _failures = 0;
++
++   if (!Lock())
++      return false;
++
++   // DEVICE in apcupsd.conf picks a UPS by serial number; blank: the first one
++   _serial[0] = '\0';
++   if (dev && *dev)
++   {
++      strlcpy(_serial, dev, sizeof(_serial));
++      TrimRight(_serial);
++   }
++
++   if (!usb_initialized)
++   {
++      if (libusb_init(NULL) != 0)
++      {
++         Dmsg(0, "%s: libusb_init failed\n", __func__);
++         return false;
++      }
++      usb_initialized = true;
++   }
++
++   libusb_device **list;
++   ssize_t cnt = libusb_get_device_list(NULL, &list);
++   if (cnt < 0)
++   {
++      Dmsg(0, "%s: libusb_get_device_list failed\n", __func__);
++      return false;
++   }
++
++   for (ssize_t i = 0; i < cnt && !_h; i++)
++   {
++      struct libusb_device_descriptor desc;
++      if (libusb_get_device_descriptor(list[i], &desc) != 0 ||
++          desc.idVendor != APC_USB_VID)
++         continue;
++
++      libusb_device_handle *h;
++      if (libusb_open(list[i], &h) != 0)
++         continue;
++
++      if (_serial[0] && desc.iSerialNumber)
++      {
++         char sn[128] = {0};
++         libusb_get_string_descriptor_ascii(h, desc.iSerialNumber,
++            (unsigned char *)sn, sizeof(sn) - 1);
++         TrimRight(sn);
++         if (strcmp(sn, _serial) != 0)
++         {
++            libusb_close(h);
++            continue;
++         }
++      }
++
++      if (libusb_kernel_driver_active(h, 0) == 1)
++         libusb_detach_kernel_driver(h, 0);
++
++      int r = libusb_claim_interface(h, 0);
++      if (r != 0)
++      {
++         Dmsg(0, "%s: claim interface failed: %s\n", __func__,
++            libusb_error_name(r));
++         libusb_close(h);
++         continue;
++      }
++
++      _h = h;
++      Dmsg(50, "%s: opened APC device %04x:%04x\n", __func__,
++         desc.idVendor, desc.idProduct);
++   }
++
++   libusb_free_device_list(list, 1);
++
++   if (!_h)
++   {
++      Dmsg(0, "%s: no APC UPS found on USB\n", __func__);
++      return false;
++   }
++
++   _open = true;
++
++   if (!SyncQueue())
++   {
++      Dmsg(0, "%s: could not get MODBUS replies back in step\n", __func__);
++      Close();
++      return false;
++   }
++
++   return true;
++}
++
++bool ModbusHidComm::Close()
++{
++   if (_h)
++   {
++      libusb_release_interface(_h, 0);
++      libusb_close(_h);
++      _h = NULL;
++   }
++   _pending.clear();
++
++   if (_lockfd >= 0)
++   {
++      close(_lockfd);
++      _lockfd = -1;
++   }
++
++   _open = false;
++   return true;
++}
++
++bool ModbusHidComm::Lock()
++{
++   static const char *LOCKFILE = "/var/run/apcupsd-modbus-usb.lock";
++
++   _lockfd = open(LOCKFILE, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++   if (_lockfd < 0)
++   {
++      Dmsg(0, "%s: cannot open %s: %s\n", __func__, LOCKFILE, strerror(errno));
++      return false;
++   }
++
++   if (flock(_lockfd, LOCK_EX | LOCK_NB) != 0)
++   {
++      Dmsg(0, "%s: another program is using the UPS (%s is locked)\n",
++         __func__, LOCKFILE);
++      close(_lockfd);
++      _lockfd = -1;
++      return false;
++   }
++
++   return true;
++}
++
++bool ModbusHidComm::Send(const uint8_t *pdu, unsigned int len, const Pending &p)
++{
++   if (len > REPORT_SIZE - 1 || !_h)
++      return false;
++
++   // Give the gateway a moment between requests
++   uint64_t gap = NowMs() - _lastOutMs;
++   if (gap < MIN_OUT_GAP_MS)
++      usleep((MIN_OUT_GAP_MS - gap) * 1000);
++
++   uint8_t rpt[REPORT_SIZE] = {0};
++   rpt[0] = RPT_TO_UPS;
++   memcpy(rpt + 1, pdu, len);
++
++   int n = 0;
++   int r = libusb_interrupt_transfer(_h, LIBUSB_ENDPOINT_OUT | 1, rpt,
++      REPORT_SIZE, &n, OUT_TIMEOUT_MS);
++   _lastOutMs = NowMs();
++   if (r != 0 || n != (int)REPORT_SIZE)
++   {
++      Dmsg(0, "%s: USB write failed: %s (%d bytes)\n", __func__,
++         libusb_error_name(r), n);
++      return false;
++   }
++
++   // Queued only once it's really out: from here on a reply is owed to it
++   _pending.push_back(p);
++   return true;
++}
++
++bool ModbusHidComm::SendRead(uint16_t reg, unsigned int nregs, unsigned int *id)
++{
++   const uint8_t req[6] = { _slaveaddr, MODBUS_FC_READ_HOLDING_REGS,
++      (uint8_t)(reg >> 8), (uint8_t)reg, 0, (uint8_t)nregs };
++   Pending p = { _nextId++, MODBUS_FC_READ_HOLDING_REGS,
++      (uint8_t)(nregs * 2), {0, 0, 0, 0} };
++   if (id)
++      *id = p.id;
++   return Send(req, sizeof(req), p);
++}
++
++// 1: a MODBUS frame (63 bytes) is in frame; 0: nothing (timeout, or another
++// HID report); -1: USB error
++int ModbusHidComm::ReadFrame(uint8_t *frame, unsigned int timeout_ms)
++{
++   uint8_t rpt[REPORT_SIZE];
++   int n = 0;
++   int r = libusb_interrupt_transfer(_h, LIBUSB_ENDPOINT_IN | 1, rpt,
++      REPORT_SIZE, &n, timeout_ms);
++   if (r == LIBUSB_ERROR_TIMEOUT)
++      return 0;
++   if (r != 0)
++   {
++      Dmsg(0, "%s: USB read failed: %s\n", __func__, libusb_error_name(r));
++      return -1;
++   }
++
++   // Only MODBUS replies; the UPS also sends its ordinary HID reports here
++   if (n < 4 || rpt[0] != RPT_FROM_UPS)
++      return 0;
++
++   memcpy(frame, rpt + 1, REPORT_SIZE - 1);
++   return 1;
++}
++
++// Does reply f answer this request?
++static bool Fits(const uint8_t *f, uint8_t slave, uint8_t fc, uint8_t datalen,
++                 const uint8_t *echo, bool *exception)
++{
++   if (f[0] != slave)
++      return false;
++
++   if (f[1] == (fc | 0x80))
++   {
++      *exception = true;
++      return true;
++   }
++
++   if (f[1] != fc)
++      return false;
++
++   if (fc == 0x03)
++      return f[2] == datalen;               // byte count
++   return memcmp(f + 2, echo, 4) == 0;      // write: reg and count echoed
++}
++
++// Matches reply f to the oldest queued request it fits, dropping that
++// request and any ahead of it (those got no reply). Returns its id, or 0.
++unsigned int ModbusHidComm::MatchFrame(const uint8_t *f, bool *exception)
++{
++   for (size_t i = 0; i < _pending.size(); i++)
++   {
++      bool exc = false;
++      const Pending &p = _pending[i];
++      if (Fits(f, _slaveaddr, p.fc, p.datalen, p.echo, &exc))
++      {
++         unsigned int id = p.id;
++         if (i)
++            Dmsg(50, "%s: %u request(s) got no reply\n", __func__, (unsigned)i);
++         _pending.erase(_pending.begin(), _pending.begin() + i + 1);
++         *exception = exc;
++         return id;
++      }
++   }
++
++   Dmsg(50, "%s: reply fits no pending request (fc=0x%02x len=%u), discarded\n",
++      __func__, f[1], f[2]);
++   return 0;
++}
++
++// Sends req and waits for its reply (63 bytes into rsp). False on no reply,
++// a MODBUS exception or a USB error.
++bool ModbusHidComm::Transact(const uint8_t *req, unsigned int reqlen,
++                             const Pending &p, uint8_t *rsp)
++{
++   if (_pending.size() > MAX_PENDING)
++   {
++      Dmsg(0, "%s: %u requests unanswered, resyncing\n", __func__,
++         (unsigned)_pending.size());
++      _pending.clear();
++      if (!SyncQueue())
++         return false;
++   }
++
++   if (!Send(req, reqlen, p))
++      return false;
++
++   uint64_t start = NowMs();
++   uint64_t last = start;
++   unsigned int pumps = 0, others = 0;
++
++   while (NowMs() - start < TRANSACTION_TIMEOUT_MS && !shutdown_requested)
++   {
++      uint8_t f[REPORT_SIZE - 1];
++      int r = ReadFrame(f, 10);
++      if (r < 0)
++         return false;
++
++      if (r > 0)
++      {
++         last = NowMs();
++         bool exc = false;
++         unsigned int id = MatchFrame(f, &exc);
++         if (id == p.id)
++         {
++            if (pumps > 1 || others > 1)
++               Dmsg(50, "%s: answered after %u pumps, %u other replies\n",
++                  __func__, pumps, others);
++            if (exc)
++            {
++               Dmsg(50, "%s: MODBUS exception 0x%02x\n", __func__, f[2]);
++               return false;
++            }
++            memcpy(rsp, f, sizeof(f));
++            return true;
++         }
++         others++;
++         continue;
++      }
++
++      // Quiet: push the reply out with another request
++      if (NowMs() - last >= PUMP_IDLE_MS)
++      {
++         if (!SendRead(PUMP_REG, PUMP_NREGS, NULL))
++            return false;
++         pumps++;
++         last = NowMs();
++      }
++   }
++
++   Dmsg(0, "%s: no reply (fc=0x%02x) after %u pumps, %u other replies\n",
++      __func__, p.fc, pumps, others);
++   return false;
++}
++
++// Gets the queue and the gateway to agree on what's outstanding.
++bool ModbusHidComm::SyncQueue()
++{
++   // Read sizes apcupsd never uses (it reads 1, 2, 4, 8, 16, 19 and 27)
++   static const uint8_t SIZES[] = { 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 17, 18 };
++   static const unsigned int NSIZES = sizeof(SIZES);
++   static const unsigned int QUIET_MS = 1500, MAX_DRAIN_MS = 15000;
++   static const unsigned int GOOD_IN_A_ROW = 3, MAX_STEPS = 48;
++   static const unsigned int REPUMP_SYNC_MS = 1500;
++
++   _pending.clear();
++   unsigned int stale = 0;
++
++   // 1: drain what the gateway still holds, until it's been quiet a while
++   uint64_t start = NowMs(), last = start;
++   while (NowMs() - last < QUIET_MS && NowMs() - start < MAX_DRAIN_MS &&
++          !shutdown_requested)
++   {
++      uint8_t f[REPORT_SIZE - 1];
++      int r = ReadFrame(f, 20);
++      if (r < 0)
++         return false;
++      if (r > 0)
++      {
++         stale++;
++         last = NowMs();
++      }
++   }
++
++   // 2: send reads in a shuffled mix of those sizes until three replies in a
++   // row are exactly the ones expected at the front of the queue
++   uint8_t order[NSIZES];
++   memcpy(order, SIZES, sizeof(order));
++   srandom((unsigned)NowMs() ^ getpid());
++   for (unsigned int i = NSIZES - 1; i > 0; i--)
++   {
++      unsigned int j = random() % (i + 1);
++      uint8_t t = order[i]; order[i] = order[j]; order[j] = t;
++   }
++
++   static const unsigned int SYNC_TIMEOUT_MS = 10000, WINDOW = 8;
++   unsigned int sent = 0, good = 0;
++   uint64_t t0 = NowMs(), lastrx = t0;
++
++   while (NowMs() - t0 < SYNC_TIMEOUT_MS && !shutdown_requested)
++   {
++      if (_pending.size() < WINDOW && sent < MAX_STEPS &&
++          NowMs() - _lastOutMs >= MIN_OUT_GAP_MS)
++      {
++         if (!SendRead(PUMP_REG, order[sent % NSIZES], NULL))
++            return false;
++         sent++;
++      }
++      else if (_pending.size() >= WINDOW && NowMs() - lastrx >= REPUMP_SYNC_MS)
++      {
++         // Window full and nothing back for a while: give up on the oldest
++         _pending.pop_front();
++         lastrx = NowMs();
++      }
++      else if (sent >= MAX_STEPS && _pending.empty())
++         break;
++
++      uint8_t f[REPORT_SIZE - 1];
++      int r = ReadFrame(f, 10);
++      if (r < 0)
++         return false;
++      if (r == 0)
++         continue;
++      lastrx = NowMs();
++
++      bool exc = false;
++      bool front = !_pending.empty() &&
++         Fits(f, _slaveaddr, _pending.front().fc, _pending.front().datalen,
++              _pending.front().echo, &exc) && !exc;
++      if (front)
++      {
++         _pending.pop_front();
++         if (++good >= GOOD_IN_A_ROW)
++         {
++            if (stale)
++               Dmsg(0, "%s: discarded %u stale MODBUS replies\n", __func__, stale);
++            Dmsg(50, "%s: in step after %u sync reads\n", __func__, sent);
++            return true;
++         }
++      }
++      else
++      {
++         if (MatchFrame(f, &exc) == 0)
++            stale++;
++         good = 0;
++      }
++   }
++
++   Dmsg(0, "%s: MODBUS replies not in step after %u sync reads\n", __func__, sent);
++   return false;
++}
++
++uint8_t *ModbusHidComm::ReadRegister(uint16_t reg, unsigned int nregs)
++{
++   Dmsg(50, "%s: reg=%u, nregs=%u\n", __func__, reg, nregs);
++
++   // Sizes used by pumps and sync reads are kept apart from real reads
++   if (nregs < 1 || nregs > 30 || nregs == PUMP_NREGS ||
++       (nregs >= 5 && nregs <= 18 && nregs != 8 && nregs != 16))
++   {
++      Dmsg(0, "%s: unsupported read size %u\n", __func__, nregs);
++      return NULL;
++   }
++
++   if (!_open && !Open(_serial))
++      return NULL;
++
++   const uint8_t req[6] = { _slaveaddr, MODBUS_FC_READ_HOLDING_REGS,
++      (uint8_t)(reg >> 8), (uint8_t)reg, 0, (uint8_t)nregs };
++   Pending p = { _nextId++, MODBUS_FC_READ_HOLDING_REGS,
++      (uint8_t)(nregs * 2), {0, 0, 0, 0} };
++
++   uint8_t rsp[REPORT_SIZE - 1];
++   if (!Transact(req, sizeof(req), p, rsp))
++   {
++      Dmsg(0, "%s: read %u/%u failed\n", __func__, reg, nregs);
++      if (++_failures >= MAX_FAILURES_BEFORE_REOPEN)
++      {
++         Dmsg(0, "%s: %u failures in a row, reopening USB device\n",
++            __func__, _failures);
++         char serial[sizeof(_serial)];
++         strlcpy(serial, _serial, sizeof(serial));
++         Open(serial);
++      }
++      return NULL;
++   }
++
++   _failures = 0;
++   uint8_t *ret = new uint8_t[nregs * 2];
++   memcpy(ret, rsp + 3, nregs * 2);    // after slave, function, byte count
++   return ret;
++}
++
++bool ModbusHidComm::WriteRegister(uint16_t reg, unsigned int nregs, const uint8_t *data)
++{
++   Dmsg(50, "%s: reg=%u, nregs=%u\n", __func__, reg, nregs);
++
++   if (nregs < 1 || nregs > 28 || !data)
++      return false;
++
++   if (!_open && !Open(_serial))
++      return false;
++
++   uint8_t req[REPORT_SIZE - 1];
++   req[0] = _slaveaddr;
++   req[1] = MODBUS_FC_WRITE_MULTIPLE_REGS;
++   req[2] = reg >> 8;
++   req[3] = reg;
++   req[4] = 0;
++   req[5] = nregs;
++   req[6] = nregs * 2;
++   memcpy(req + 7, data, nregs * 2);
++
++   Pending p = { _nextId++, MODBUS_FC_WRITE_MULTIPLE_REGS, 0,
++      { (uint8_t)(reg >> 8), (uint8_t)reg, 0, (uint8_t)nregs } };
++
++   uint8_t rsp[REPORT_SIZE - 1];
++   bool ok = Transact(req, 7 + nregs * 2, p, rsp);
++   if (!ok)
++      Dmsg(0, "%s: write %u/%u failed\n", __func__, reg, nregs);
++   return ok;
++}
+diff --git a/src/drivers/modbus/ModbusHidComm.h b/src/drivers/modbus/ModbusHidComm.h
+new file mode 100644
+index 0000000..ca2b44c
+--- /dev/null
++++ b/src/drivers/modbus/ModbusHidComm.h
+@@ -0,0 +1,100 @@
++/*
++ * ModbusHidComm.h
++ *
++ * MODBUS-over-USB transport for apcupsd: APC's USB HID MODBUS gateway,
++ * driven directly with libusb-1.0. Replaces the original ModbusUsbComm.
++ */
++
++/*
++ * Copyright (C) 2026 f3bandit
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of version 2 of the GNU General
++ * Public License as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public
++ * License along with this program; if not, write to the Free
++ * Software Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
++ * MA 02110-1335, USA.
++ */
++
++#ifndef _MODBUSHIDCOMM_H
++#define _MODBUSHIDCOMM_H
++
++#include <stdint.h>
++#include <deque>
++
++#include "ModbusComm.h"
++
++struct libusb_device_handle;
++
++class ModbusHidComm : public ModbusComm
++{
++public:
++   ModbusHidComm() : _h(NULL), _lockfd(-1), _failures(0), _nextId(1), _lastOutMs(0) {}
++   virtual ~ModbusHidComm() { Close(); }
++
++   virtual bool Open(const char *dev);
++   virtual bool Close();
++   virtual uint8_t *ReadRegister(uint16_t reg, unsigned int nregs);
++   virtual bool WriteRegister(uint16_t reg, unsigned int nregs, const uint8_t *data);
++
++protected:
++   // Requests and replies are matched here, not by ModbusComm::SendAndWait.
++   virtual bool ModbusTx(const ModbusFrame *, unsigned int) { return false; }
++   virtual bool ModbusRx(ModbusFrame *, unsigned int *) { return false; }
++
++private:
++   // APC's gateway answers every request, in order, but late: a reply
++   // usually only comes out after one or two more requests have gone in.
++   // Every request sent is kept here until its reply arrives, so a reply is
++   // matched to its request by position in the queue, not guessed from its
++   // size alone.
++   struct Pending
++   {
++      unsigned int id;      // 0 never used: MatchFrame returns 0 for "no match"
++      uint8_t fc;
++      uint8_t datalen;      // read: byte count expected in the reply
++      uint8_t echo[4];      // write: reg and count echoed in the reply
++   };
++
++   bool Send(const uint8_t *pdu, unsigned int len, const Pending &p);
++   bool SendRead(uint16_t reg, unsigned int nregs, unsigned int *id);
++   int ReadFrame(uint8_t *frame, unsigned int timeout_ms);
++   unsigned int MatchFrame(const uint8_t *f, bool *exception);
++   bool Transact(const uint8_t *req, unsigned int reqlen,
++                 const Pending &p, uint8_t *rsp);
++   bool SyncQueue();
++   bool Lock();
++
++   libusb_device_handle *_h;
++   int _lockfd;
++   char _serial[128];       // DEVICE setting: pick a UPS by serial number
++   unsigned int _failures;
++   unsigned int _nextId;
++   uint64_t _lastOutMs;
++   std::deque<Pending> _pending;
++
++   static const uint8_t RPT_TO_UPS = 0x90;     // ModbusRTURx output report
++   static const uint8_t RPT_FROM_UPS = 0x89;   // ModbusRTUTx input report
++   static const unsigned int REPORT_SIZE = 64;
++
++   // "Pumps" are harmless reads sent while waiting, to push a late reply
++   // out. Three registers is a size apcupsd itself never reads.
++   static const uint16_t PUMP_REG = 128;
++   static const unsigned int PUMP_NREGS = 3;
++
++   static const unsigned int MIN_OUT_GAP_MS = 40;
++   static const unsigned int PUMP_IDLE_MS = 40;
++   static const unsigned int TRANSACTION_TIMEOUT_MS = 4000;
++   static const unsigned int OUT_TIMEOUT_MS = 2000;
++   static const unsigned int MAX_PENDING = 48;
++   static const unsigned int MAX_FAILURES_BEFORE_REOPEN = 3;
++};
++
++#endif   /* _MODBUSHIDCOMM_H */
+diff --git a/src/drivers/modbus/modbus.cpp b/src/drivers/modbus/modbus.cpp
+index dc70430..b63c168 100644
+--- a/src/drivers/modbus/modbus.cpp
++++ b/src/drivers/modbus/modbus.cpp
+@@ -42,7 +42,7 @@
+ #include "ModbusRs232Comm.h"
+ 
+ #ifdef HAVE_MODBUS_USB_DRIVER
+-#include "ModbusUsbComm.h"
++#include "ModbusHidComm.h"
+ #endif
+ 
+ using namespace APCModbusMapping;
+@@ -230,7 +230,7 @@ bool ModbusUpsDriver::Open()
+       if (_ups->cable.type == CABLE_SMART)
+          _comm = new ModbusRs232Comm();
+       else
+-         _comm = new ModbusUsbComm();
++         _comm = new ModbusHidComm();
+ #else
+       _comm = new ModbusRs232Comm();
+ #endif
