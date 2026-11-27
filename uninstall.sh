@@ -1,16 +1,26 @@
 #!/bin/sh
-# Restores the stock apc_modbus driver and unlocks the nut package.
+# Restores the stock apcupsd/apcaccess and unlocks the apcupsd package.
 
 set -eu
 
-DRV=/usr/local/libexec/nut
+SBIN=/usr/local/sbin
+RC=/usr/local/etc/rc.d/apcupsd.sh
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root"; exit 1; }
 
-if [ -f "$DRV/apc_modbus.orig" ]; then
-    mv -f "$DRV/apc_modbus.orig" "$DRV/apc_modbus"
-    echo "stock driver restored"
-else
-    echo "no saved stock driver found; reinstall the nut package to restore it"
-fi
-pkg unlock -y nut >/dev/null 2>&1 || true
+[ -x "$RC" ] && "$RC" stop >/dev/null 2>&1 || true
+pkill -x apcupsd >/dev/null 2>&1 || true
+sleep 2
+rm -f /var/run/apcupsd.pid
+
+for f in apcupsd apcaccess; do
+    if [ -f "$SBIN/$f.orig" ]; then
+        mv -f "$SBIN/$f.orig" "$SBIN/$f"
+        echo "stock $f restored"
+    else
+        echo "no saved stock $f found; reinstall the apcupsd package to restore it"
+    fi
+done
+pkg unlock -y apcupsd >/dev/null 2>&1 || true
+
+[ -x "$RC" ] && "$RC" start || true
