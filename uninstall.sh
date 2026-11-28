@@ -1,5 +1,6 @@
 #!/bin/sh
-# Restores the stock apcupsd/apcaccess and unlocks the apcupsd package.
+# Restores the stock apcupsd/apcaccess and Services > UPS page, and unlocks
+# the apcupsd package.
 
 set -eu
 
@@ -22,5 +23,6 @@ for f in apcupsd apcaccess; do
     fi
 done
 pkg unlock -y apcupsd >/dev/null 2>&1 || true
+[ -f "$(dirname "$0")/apcupsd-help.php" ] && php -f "$(dirname "$0")/apcupsd-help.php" restore || true
 
 [ -x "$RC" ] && "$RC" start || true

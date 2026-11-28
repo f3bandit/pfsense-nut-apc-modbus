@@ -13,10 +13,10 @@ index 547cb6b..4111c1f 100644
  
 diff --git a/src/drivers/modbus/ModbusHidComm.cpp b/src/drivers/modbus/ModbusHidComm.cpp
 new file mode 100644
-index 0000000..34efea0
+index 0000000..05bedce
 --- /dev/null
 +++ b/src/drivers/modbus/ModbusHidComm.cpp
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,726 @@
 +/*
 + * ModbusHidComm.cpp
 + *
@@ -46,9 +46,11 @@ index 0000000..34efea0
 + * How the gateway behaves (measured on an SMC1000-2UC, firmware UPS 18.2,
 + * under pfSense 2.9.x / FreeBSD):
 + *
-+ * - A request goes out as output report 0x90 and its reply comes back as
-+ *   input report 0x89: 63 bytes of MODBUS frame (slave, function, data),
-+ *   no CRC.
++ * - A request goes out as an output report (usage ModbusRTURx, 0x90 on
++ *   this unit) and its reply comes back as an input report (ModbusRTUTx,
++ *   0x89): 63 bytes of MODBUS frame (slave, function, data), no CRC. Other
++ *   models may number them differently, so the report IDs and endpoints are
++ *   read from the UPS's own descriptors at open (FindLayout).
 + * - Replies come back in the order the requests went in, but late: a reply
 + *   usually only comes out once one or two more requests have been sent
 + *   after it. Waiting longer doesn't help; sending something does.
@@ -160,19 +162,32 @@ index 0000000..34efea0
 +         }
 +      }
 +
-+      if (libusb_kernel_driver_active(h, 0) == 1)
-+         libusb_detach_kernel_driver(h, 0);
++      _h = h;
++      FindLayout();
++      if (!_epOut)
++      {
++         // APC's gateway only takes MODBUS requests on the interrupt OUT
++         // endpoint (it ignores them sent with SET_REPORT)
++         Dmsg(0, "%s: UPS has no interrupt OUT endpoint, so no MODBUS over USB\n",
++            __func__);
++         libusb_close(h);
++         _h = NULL;
++         continue;
++      }
 +
-+      int r = libusb_claim_interface(h, 0);
++      if (libusb_kernel_driver_active(h, _iface) == 1)
++         libusb_detach_kernel_driver(h, _iface);
++
++      int r = libusb_claim_interface(h, _iface);
 +      if (r != 0)
 +      {
 +         Dmsg(0, "%s: claim interface failed: %s\n", __func__,
 +            libusb_error_name(r));
 +         libusb_close(h);
++         _h = NULL;
 +         continue;
 +      }
 +
-+      _h = h;
 +      Dmsg(50, "%s: opened APC device %04x:%04x\n", __func__,
 +         desc.idVendor, desc.idProduct);
 +   }
@@ -197,11 +212,157 @@ index 0000000..34efea0
 +   return true;
 +}
 +
++// Reads where the MODBUS gateway lives from the UPS's own descriptors: the
++// HID interface, its interrupt endpoints, and (from the HID report
++// descriptor) the report IDs of the ModbusRTURx/ModbusRTUTx usages, the
++// way NUT's apc_modbus driver does. Anything it can't read keeps its default.
++void ModbusHidComm::FindLayout()
++{
++   _iface = 0;
++   _epIn = 0x81;
++   _epOut = 0x01;
++   _txId = DEFAULT_RPT_TO_UPS;
++   _rxId = DEFAULT_RPT_FROM_UPS;
++
++   libusb_device *dev = libusb_get_device(_h);
++   struct libusb_config_descriptor *cfg = NULL;
++   if (libusb_get_active_config_descriptor(dev, &cfg) == 0 && cfg)
++   {
++      bool found = false;
++      for (int i = 0; i < cfg->bNumInterfaces && !found; i++)
++      {
++         if (cfg->interface[i].num_altsetting < 1)
++            continue;
++         const struct libusb_interface_descriptor *id =
++            &cfg->interface[i].altsetting[0];
++         if (id->bInterfaceClass != LIBUSB_CLASS_HID)
++            continue;
++         found = true;
++         _iface = id->bInterfaceNumber;
++         uint8_t in = 0, out = 0;
++         for (int e = 0; e < id->bNumEndpoints; e++)
++         {
++            const struct libusb_endpoint_descriptor *ep = &id->endpoint[e];
++            if ((ep->bmAttributes & 0x03) != LIBUSB_TRANSFER_TYPE_INTERRUPT)
++               continue;
++            if (ep->bEndpointAddress & LIBUSB_ENDPOINT_IN)
++            {
++               if (!in)
++                  in = ep->bEndpointAddress;
++            }
++            else if (!out)
++               out = ep->bEndpointAddress;
++         }
++         if (in)
++            _epIn = in;
++         _epOut = out;   // 0: none (checked in Open)
++      }
++      libusb_free_config_descriptor(cfg);
++   }
++
++   // HID report descriptor: GET_DESCRIPTOR (type 0x22) to the interface
++   uint8_t d[4096];
++   int len = libusb_control_transfer(_h, 0x81, 0x06, 0x22 << 8, _iface,
++      d, sizeof(d), 2000);
++   int tx = -1, rx = -1;
++   if (len > 0 && ParseReportDescriptor(d, len, &tx, &rx))
++   {
++      _txId = tx;
++      _rxId = rx;
++   }
++   else
++      Dmsg(0, "%s: MODBUS reports not found in the HID descriptor; "
++         "using 0x%02x/0x%02x\n", __func__, _txId, _rxId);
++
++   Dmsg(50, "%s: interface %d, endpoints in 0x%02x out 0x%02x, "
++      "reports to UPS 0x%02x from UPS 0x%02x\n", __func__, _iface, _epIn,
++      _epOut, _txId, _rxId);
++}
++
++// Finds the report IDs of the Output item with usage ModbusRTURx (tx) and
++// the Input item with usage ModbusRTUTx (rx). True if both were found.
++bool ModbusHidComm::ParseReportDescriptor(const uint8_t *d, int len,
++                                          int *tx, int *rx)
++{
++   uint32_t page = 0, reportId = 0;
++   uint32_t pageStack[8], idStack[8];
++   int depth = 0;
++   uint32_t usages[32];
++   uint8_t usageSize[32];
++   int nusages = 0;
++
++   for (int i = 0; i < len; )
++   {
++      uint8_t b = d[i++];
++      if (b == 0xFE)   // long item: skip it
++      {
++         if (i + 1 >= len)
++            break;
++         i += 2 + d[i];
++         continue;
++      }
++
++      int size = b & 0x03;
++      if (size == 3)
++         size = 4;
++      if (i + size > len)
++         break;
++      uint32_t v = 0;
++      for (int k = 0; k < size; k++)
++         v |= (uint32_t)d[i + k] << (8 * k);
++      i += size;
++
++      int type = (b >> 2) & 0x03, tag = b >> 4;
++      if (type == 1)          // global
++      {
++         if (tag == 0)
++            page = v;
++         else if (tag == 8)
++            reportId = v;
++         else if (tag == 10 && depth < 8)   // push
++         {
++            pageStack[depth] = page;
++            idStack[depth++] = reportId;
++         }
++         else if (tag == 11 && depth > 0)   // pop
++         {
++            page = pageStack[--depth];
++            reportId = idStack[depth];
++         }
++      }
++      else if (type == 2)     // local
++      {
++         if (tag == 0 && nusages < 32)
++         {
++            usages[nusages] = v;
++            usageSize[nusages++] = size;
++         }
++      }
++      else if (type == 0)     // main
++      {
++         if (tag == 8 || tag == 9)   // Input, Output
++         {
++            for (int u = 0; u < nusages; u++)
++            {
++               uint32_t usage = usageSize[u] == 4 ? usages[u] : (page << 16) | usages[u];
++               if (tag == 9 && usage == USAGE_MODBUS_RTU_RX && reportId)
++                  *tx = reportId;
++               else if (tag == 8 && usage == USAGE_MODBUS_RTU_TX && reportId)
++                  *rx = reportId;
++            }
++         }
++         nusages = 0;   // local items end with each main item
++      }
++   }
++
++   return *tx > 0 && *tx < 256 && *rx > 0 && *rx < 256;
++}
++
 +bool ModbusHidComm::Close()
 +{
 +   if (_h)
 +   {
-+      libusb_release_interface(_h, 0);
++      libusb_release_interface(_h, _iface);
 +      libusb_close(_h);
 +      _h = NULL;
 +   }
@@ -251,12 +412,12 @@ index 0000000..34efea0
 +      usleep((MIN_OUT_GAP_MS - gap) * 1000);
 +
 +   uint8_t rpt[REPORT_SIZE] = {0};
-+   rpt[0] = RPT_TO_UPS;
++   rpt[0] = _txId;
 +   memcpy(rpt + 1, pdu, len);
 +
 +   int n = 0;
-+   int r = libusb_interrupt_transfer(_h, LIBUSB_ENDPOINT_OUT | 1, rpt,
-+      REPORT_SIZE, &n, OUT_TIMEOUT_MS);
++   int r = libusb_interrupt_transfer(_h, _epOut, rpt, REPORT_SIZE, &n,
++      OUT_TIMEOUT_MS);
 +   _lastOutMs = NowMs();
 +   if (r != 0 || n != (int)REPORT_SIZE)
 +   {
@@ -287,8 +448,8 @@ index 0000000..34efea0
 +{
 +   uint8_t rpt[REPORT_SIZE];
 +   int n = 0;
-+   int r = libusb_interrupt_transfer(_h, LIBUSB_ENDPOINT_IN | 1, rpt,
-+      REPORT_SIZE, &n, timeout_ms);
++   int r = libusb_interrupt_transfer(_h, _epIn, rpt, REPORT_SIZE, &n,
++      timeout_ms);
 +   if (r == LIBUSB_ERROR_TIMEOUT)
 +      return 0;
 +   if (r != 0)
@@ -298,7 +459,7 @@ index 0000000..34efea0
 +   }
 +
 +   // Only MODBUS replies; the UPS also sends its ordinary HID reports here
-+   if (n < 4 || rpt[0] != RPT_FROM_UPS)
++   if (n < 4 || rpt[0] != _rxId)
 +      return 0;
 +
 +   memcpy(frame, rpt + 1, REPORT_SIZE - 1);
@@ -584,10 +745,10 @@ index 0000000..34efea0
 +}
 diff --git a/src/drivers/modbus/ModbusHidComm.h b/src/drivers/modbus/ModbusHidComm.h
 new file mode 100644
-index 0000000..ca2b44c
+index 0000000..c9a02e9
 --- /dev/null
 +++ b/src/drivers/modbus/ModbusHidComm.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,114 @@
 +/*
 + * ModbusHidComm.h
 + *
@@ -626,7 +787,9 @@ index 0000000..ca2b44c
 +class ModbusHidComm : public ModbusComm
 +{
 +public:
-+   ModbusHidComm() : _h(NULL), _lockfd(-1), _failures(0), _nextId(1), _lastOutMs(0) {}
++   ModbusHidComm() : _h(NULL), _lockfd(-1), _failures(0), _nextId(1), _lastOutMs(0),
++      _iface(0), _epIn(0x81), _epOut(0x01), _txId(DEFAULT_RPT_TO_UPS),
++      _rxId(DEFAULT_RPT_FROM_UPS) {}
 +   virtual ~ModbusHidComm() { Close(); }
 +
 +   virtual bool Open(const char *dev);
@@ -661,6 +824,8 @@ index 0000000..ca2b44c
 +                 const Pending &p, uint8_t *rsp);
 +   bool SyncQueue();
 +   bool Lock();
++   void FindLayout();
++   bool ParseReportDescriptor(const uint8_t *d, int len, int *tx, int *rx);
 +
 +   libusb_device_handle *_h;
 +   int _lockfd;
@@ -670,8 +835,18 @@ index 0000000..ca2b44c
 +   uint64_t _lastOutMs;
 +   std::deque<Pending> _pending;
 +
-+   static const uint8_t RPT_TO_UPS = 0x90;     // ModbusRTURx output report
-+   static const uint8_t RPT_FROM_UPS = 0x89;   // ModbusRTUTx input report
++   // Where the UPS's MODBUS gateway lives, read from the UPS itself at open
++   // (FindLayout); these defaults are what APC units have been seen to use.
++   int _iface;              // the HID interface
++   uint8_t _epIn;           // its interrupt IN endpoint
++   uint8_t _epOut;          // its interrupt OUT endpoint (0: none)
++   uint8_t _txId;           // output report requests go out in (usage ModbusRTURx)
++   uint8_t _rxId;           // input report replies come back in (usage ModbusRTUTx)
++
++   static const uint8_t DEFAULT_RPT_TO_UPS = 0x90;
++   static const uint8_t DEFAULT_RPT_FROM_UPS = 0x89;
++   static const uint32_t USAGE_MODBUS_RTU_RX = 0xFF8600FC;   // to the UPS
++   static const uint32_t USAGE_MODBUS_RTU_TX = 0xFF8600FD;   // from the UPS
 +   static const unsigned int REPORT_SIZE = 64;
 +
 +   // "Pumps" are harmless reads sent while waiting, to push a late reply

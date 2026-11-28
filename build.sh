@@ -141,7 +141,7 @@ git -C "$WORK/apcupsd" checkout -q "$APCUPSD_COMMIT"
 mkdir -p "$WORK/pkg/apcupsd-modbus"
 cp "$WORK/apcupsd/src/apcupsd" "$WORK/apcupsd/src/apcaccess" "$WORK/pkg/apcupsd-modbus/"
 llvm-strip "$WORK/pkg/apcupsd-modbus/apcupsd" "$WORK/pkg/apcupsd-modbus/apcaccess"
-cp "$TOP/install.sh" "$TOP/uninstall.sh" "$WORK/pkg/apcupsd-modbus/"
+cp "$TOP/install.sh" "$TOP/uninstall.sh" "$TOP/gui/apcupsd-help.php" "$WORK/pkg/apcupsd-modbus/"
 tar -czf "$OUT/pfsense-apcupsd-modbus.tar.gz" -C "$WORK/pkg" apcupsd-modbus
 
 # --- optional: NUT apc_modbus driver ----------------------------------------

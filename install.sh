@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs the ModBus-USB build of apcupsd/apcaccess over the ones from
 # pfSense's apcupsd package, and locks the package so updates don't replace
-# them. The pfSense apcupsd GUI, dashboard widget and config are untouched.
+# them. Adds plain-English help to the Services > UPS page; the settings,
+# dashboard widget and config are untouched.
 # Run as root on the pfSense box from the extracted release folder.
 
 set -eu
@@ -39,6 +40,11 @@ for f in apcupsd apcaccess; do
 done
 pkg lock -y apcupsd >/dev/null 2>&1 || true
 echo "installed ModBus-USB apcupsd; apcupsd package locked"
+
+# Plain-English help on Services > UPS (help text only; settings untouched)
+if [ -f "$HERE/apcupsd-help.php" ]; then
+    php -f "$HERE/apcupsd-help.php" apply || echo "Services > UPS help not added (the service itself is fine)"
+fi
 
 if [ -x "$RC" ]; then
     "$RC" start

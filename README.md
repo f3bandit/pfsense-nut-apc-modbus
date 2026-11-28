@@ -26,8 +26,9 @@ included for people who use the pfSense **nut** package instead.
 
 Measured on an SMC1000-2UC (firmware UPS 18.2):
 
-- A request goes out as HID output report `0x90`; its reply comes back as
-  input report `0x89` (63 bytes of MODBUS frame, no CRC).
+- A request goes out as a HID output report (usage ModbusRTURx, `0x90` on
+  this unit); its reply comes back as an input report (ModbusRTUTx, `0x89`):
+  63 bytes of MODBUS frame, no CRC.
 - Replies come back **in order, but late**: a reply usually only comes out
   once one or two more requests have been sent after it. Waiting longer
   doesn't help; sending another request does.
@@ -40,6 +41,10 @@ Only the transport. `src/drivers/modbus/ModbusUsbComm.cpp` is replaced by
 `ModbusHidComm.cpp` (see `patches/apcupsd/0001-hid-modbus-transport.patch`),
 which talks to the UPS directly with libusb-1.0 (FreeBSD base):
 
+- the HID interface, its interrupt endpoints and the report IDs of the
+  ModbusRTURx/ModbusRTUTx usages are read from the UPS's own descriptors, as
+  NUT's `apc_modbus` driver does (defaults `0x90`/`0x89` if they can't be
+  read)
 - every request sent is queued until its reply arrives, and each reply is
   matched to the oldest queued request it fits (by function, byte count, or
   the echoed register for writes); requests it skipped are dropped as lost
@@ -83,7 +88,12 @@ for apcupsd are applied on top.
    package so pfSense updates don't overwrite them, restarts the service and
    prints the UPS values after the first full read.
 
-The dashboard card and Services → UPS page keep working as before.
+The dashboard card and Services → UPS page keep working as before, and the
+Services → UPS page gains plain-English help: a quick-setup table (which UPS
+Cable, UPS Type and Device for each kind of UPS), how to turn ModBus on at
+the UPS, how to check it's working, and help on every field. Only the help
+text changes (`gui/apcupsd-help.php`); the stock page is kept as
+`/usr/local/pkg/apcupsd.xml.orig`.
 
 ### Before upgrading pfSense
 
@@ -97,7 +107,8 @@ base).
 sh /tmp/apcupsd-modbus/uninstall.sh
 ```
 
-Restores the stock binaries, unlocks the package and restarts the service.
+Restores the stock binaries and Services → UPS page, unlocks the package and
+restarts the service.
 
 ## Optional: NUT `apc_modbus` with USB
 
