@@ -1,12 +1,16 @@
 # pfsense-nut-apc-modbus
 
-Reliable **ModBus-over-USB** for APC Smart-UPS units on **pfSense 2.9.x**
-(FreeBSD, amd64), such as the SMC1000-2UC.
+Reliable **ModBus-over-USB** for APC Smart-UPS units (SMC, SMT, SRT) on
+**pfSense 2.9.x** (FreeBSD, amd64), such as the SMC1000-2UC.
 
 The main build is a **drop-in apcupsd** for the pfSense **apcupsd** package:
 same Services → UPS page, same dashboard card, same `apcaccess`, same shutdown
 behaviour — with apcupsd's ModBus-over-USB transport replaced by a new one
-written for how APC's USB gateway actually behaves.
+written for how APC's USB gateway actually behaves. It also adds
+plain-English setup help to the Services → UPS page, since apcupsd's own
+settings are hard to make sense of.
+
+Latest release: [v1.0.1](../../releases/latest).
 
 An optional build of NUT's own `apc_modbus` driver with USB support is
 included for people who use the pfSense **nut** package instead.
@@ -71,8 +75,10 @@ for apcupsd are applied on top.
 ## Install (apcupsd)
 
 1. In pfSense, have the **apcupsd** package installed and configured with
-   **UPS Type: ModBus** and **Cable: USB** (Services → UPS). If the **nut**
-   package is installed, remove it — only one program may talk to the UPS.
+   **UPS Cable: usb**, **UPS Type: modbus** and **Device** left blank
+   (Services → UPS), and ModBus turned on at the UPS itself (after install,
+   the help on that page explains how for each model). If the **nut** package
+   is installed, remove it — only one program may talk to the UPS.
 2. Download `pfsense-apcupsd-modbus.tar.gz` from [Releases](../../releases)
    and upload it (**Diagnostics → Command Prompt → Upload File**; it lands in
    `/tmp`).
@@ -81,6 +87,8 @@ for apcupsd are applied on top.
    ```sh
    cd /tmp && tar xzf pfsense-apcupsd-modbus.tar.gz && sh apcupsd-modbus/install.sh
    ```
+
+   Upgrading from an earlier release is the same command.
 
    This stops every running apcupsd, saves the stock binaries as
    `apcupsd.orig` / `apcaccess.orig` (a stock binary put back by a pfSense
@@ -152,15 +160,19 @@ already-downloaded FreeBSD base archive.
 | NUT (optional) | `v2.8.5` `0e051f9` |
 | FreeBSD sysroot | 15.0-RELEASE base |
 
-## Target hardware
+## Hardware
 
-- APC Smart-UPS SMC1000-2UC (firmware UPS 18.2) on pfSense CE 2.9.2-RELEASE
-  (FreeBSD 16.0-CURRENT)
+Tested on an APC Smart-UPS SMC1000-2UC (firmware UPS 18.2) on pfSense CE
+2.9.2-RELEASE (FreeBSD 16.0-CURRENT). Its ModBus is the front panel's
+Communication Protocol setting, `cP.1` (on by default).
 
-Schneider does not officially list ModBus support for SMC units, but the
-SMC1000-2UC exposes it (front panel setting `cP.1`).
+Other APC models with ModBus over USB (SMT with UPS firmware 9.0 or later,
+SRT) use the same registers, and the USB layout is read from each UPS, so
+they should work too, but haven't been tested yet. SMX units have no ModBus
+over USB or serial: use apcupsd's plain `usb` type for them. Reports from
+other models are welcome.
 
-Tested on that unit with v1.0.0:
+Tested on the SMC1000-2UC:
 
 - reads: every `apcaccess` field (status, voltages, load, power, charge,
   runtime, temperature, battery and manufacturing dates, serial, firmware)
@@ -170,6 +182,8 @@ Tested on that unit with v1.0.0:
 - the USB lock keeping a second program off the UPS
 - stop/start of the service, and `uninstall.sh` / `install.sh` from the
   release package
+- v1.0.1: the USB layout read from the UPS itself, the Services → UPS help
+  added and removed by install/uninstall
 
 ## Credits
 
